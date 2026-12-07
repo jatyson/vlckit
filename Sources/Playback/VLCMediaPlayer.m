@@ -380,15 +380,18 @@ static void HandleMediaPlayerTrackSelectionChanged(void *opaque, libvlc_track_ty
 static void HandleMediaPlayerMediaChanged(void *opaque, libvlc_media_t *libvlc_media)
 {
     @autoreleasepool {
+        /* Resolve the media now, while libVLC holds it: with asynchronous event
+         * delivery, the block may run after the media has been released, and
+         * must not touch the raw descriptor. The VLCMedia keeps it alive. */
+        VLCMedia *newMedia = nil;
+        if (libvlc_media != NULL) {
+            newMedia = (__bridge VLCMedia *)libvlc_media_get_user_data(libvlc_media);
+            if (newMedia == nil) {
+                newMedia = [VLCMedia mediaWithLibVLCMediaDescriptor:libvlc_media];
+            }
+        }
         VLCEventsHandler *eventsHandler = (__bridge VLCEventsHandler *)opaque;
         [eventsHandler handleEvent:^(id _Nonnull object) {
-            VLCMedia *newMedia = nil;
-            if (libvlc_media != NULL) {
-                newMedia = (__bridge VLCMedia *)libvlc_media_get_user_data(libvlc_media);
-                if (newMedia == nil) {
-                    newMedia = [VLCMedia mediaWithLibVLCMediaDescriptor:libvlc_media];
-                }
-            }
             VLCMediaPlayer *mediaPlayer = (VLCMediaPlayer *)object;
             [mediaPlayer mediaPlayerMediaChanged: newMedia];
             if (newMedia != nil)
@@ -400,13 +403,15 @@ static void HandleMediaPlayerMediaChanged(void *opaque, libvlc_media_t *libvlc_m
 static void HandleMediaPlayerMediaMetaChanged(void *opaque, libvlc_media_t *libvlc_media)
 {
     @autoreleasepool {
+        if (libvlc_media == NULL)
+            return;
+
+        /* Resolve the media now: see HandleMediaPlayerMediaChanged */
+        VLCMedia *media = (__bridge VLCMedia *)libvlc_media_get_user_data(libvlc_media);
+        if (media == nil)
+            media = [VLCMedia mediaWithLibVLCMediaDescriptor:libvlc_media];
         VLCEventsHandler *eventsHandler = (__bridge VLCEventsHandler *)opaque;
         [eventsHandler handleEvent:^(id _Nonnull object) {
-            if (libvlc_media == NULL)
-                return;
-            VLCMedia *media = (__bridge VLCMedia *)libvlc_media_get_user_data(libvlc_media);
-            if (media == nil)
-                media = [VLCMedia mediaWithLibVLCMediaDescriptor:libvlc_media];
             [media metaChanged];
         }];
     }
@@ -457,11 +462,12 @@ static void HandleMediaPlayerMediaAttachmentsAdded(void *opaque, libvlc_media_t 
         if (artworkData == nil)
             return;
 
+        /* Resolve the media now: see HandleMediaPlayerMediaChanged */
+        VLCMedia *media = (__bridge VLCMedia *)libvlc_media_get_user_data(libvlc_media);
+        if (media == nil)
+            media = [VLCMedia mediaWithLibVLCMediaDescriptor:libvlc_media];
         VLCEventsHandler *eventsHandler = (__bridge VLCEventsHandler *)opaque;
         [eventsHandler handleEvent:^(id _Nonnull object) {
-            VLCMedia *media = (__bridge VLCMedia *)libvlc_media_get_user_data(libvlc_media);
-            if (media == nil)
-                media = [VLCMedia mediaWithLibVLCMediaDescriptor:libvlc_media];
             [media artworkAttachmentReceived:artworkData];
         }];
     }
