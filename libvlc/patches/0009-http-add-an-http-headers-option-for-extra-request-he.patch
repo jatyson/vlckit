@@ -1,0 +1,317 @@
+From b63c23ba0f77798282c492f5f835ba817779c425 Mon Sep 17 00:00:00 2001
+From: Jeff Tyson <jatyson@gmail.com>
+Date: Mon, 7 Dec 2026 10:38:04 -0600
+Subject: [PATCH] http: add an http-headers option for extra request header
+ fields
+
+The option takes "Name: Value" lines and adds them to every request made by
+the HTTP access module and by the adaptive (DASH/HLS) module, after the
+fields VLC sets itself, which they never replace. Fields describing the
+connection or message framing are skipped.
+---
+ modules/access/http/access.c                  | 16 ++++
+ modules/access/http/file_test.c               | 31 ++++++++
+ modules/access/http/resource.c                | 76 +++++++++++++++++++
+ modules/access/http/resource.h                | 14 ++++
+ .../demux/adaptive/http/HTTPConnection.cpp    | 17 ++++-
+ .../demux/adaptive/http/HTTPConnection.hpp    |  1 +
+ 6 files changed, 153 insertions(+), 2 deletions(-)
+
+diff --git a/modules/access/http/access.c b/modules/access/http/access.c
+index e7d0748e62..f89de9996b 100644
+--- a/modules/access/http/access.c
++++ b/modules/access/http/access.c
+@@ -209,6 +209,15 @@ static int Open(vlc_object_t *obj)
+     if (sys->resource == NULL)
+         goto error;
+ 
++    char *headers = var_InheritString(obj, "http-headers");
++    if (headers != NULL)
++    {
++        int val = vlc_http_res_set_extra_headers(sys->resource, headers);
++        free(headers);
++        if (unlikely(val))
++            goto error;
++    }
++
+     ret = vlc_credential_get(&crd, obj, NULL, NULL, NULL, NULL);
+     if (ret == 0)
+         vlc_http_res_set_login(sys->resource,
+@@ -365,4 +374,11 @@ vlc_module_begin()
+                   "e.g. \"FooBar/1.2.3\"."))
+         change_safe()
+         change_private()
++    add_string("http-headers", NULL, N_("Additional headers"),
++               N_("Header fields added to each HTTP request, as \"Name: "
++                  "Value\" lines separated by line feeds. Fields the request "
++                  "already has, such as the User-Agent and Referer, are not "
++                  "replaced."))
++        change_safe()
++        change_volatile()
+ vlc_module_end()
+diff --git a/modules/access/http/file_test.c b/modules/access/http/file_test.c
+index 4329493563..4d36d577ee 100644
+--- a/modules/access/http/file_test.c
++++ b/modules/access/http/file_test.c
+@@ -48,6 +48,7 @@ static uintmax_t offset = 0;
+ static bool secure = true;
+ static bool etags = false;
+ static int lang = -1;
++static bool extra_headers = false;
+ 
+ static vlc_http_cookie_jar_t *jar;
+ 
+@@ -261,6 +262,27 @@ int main(void)
+ 
+     vlc_http_file_destroy(f);
+ 
++    /* Extra header fields: added after the resource's own, which they never
++     * replace; connection fields and malformed lines are skipped */
++    replies[0] = "HTTP/1.1 200 OK\r\n\r\n";
++    offset = 0;
++    f = vlc_http_file_create(NULL, url_http, ua, NULL);
++    assert(f != NULL);
++    assert(vlc_http_res_set_extra_headers(f,
++        " X-Test : hello world \r\n"
++        "Origin: https://example.org\n"
++        "Range: bytes=99-\n"
++        "User-Agent: Other/1.0\n"
++        "Host: evil.example\n"
++        "Bad Name: x\n"
++        "no colon\n"
++        "\n") == 0);
++    extra_headers = true;
++    assert(vlc_http_file_get_status(f) == 200);
++    extra_headers = false;
++    assert(vlc_http_res_set_extra_headers(f, NULL) == 0);
++    vlc_http_file_destroy(f);
++
+     /* Dummy API calls */
+     f = vlc_http_file_create(NULL, "ftp://localhost/foo", NULL, NULL);
+     assert(f == NULL);
+@@ -379,6 +401,15 @@ struct vlc_http_msg *vlc_http_mgr_request(struct vlc_http_mgr *mgr, bool https,
+     assert(str != NULL && !strncmp(str, "bytes=", 6)
+         && strtoul(str + 6, &end, 10) == offset && *end == '-');
+ 
++    str = vlc_http_msg_get_header(req, "X-Test");
++    assert(extra_headers ? (str != NULL && !strcmp(str, "hello world"))
++                         : str == NULL);
++    str = vlc_http_msg_get_header(req, "Origin");
++    assert(extra_headers ? (str != NULL && !strcmp(str, "https://example.org"))
++                         : str == NULL);
++    assert(vlc_http_msg_get_header(req, "Host") == NULL);
++    assert(vlc_http_msg_get_header(req, "Bad Name") == NULL);
++
+     time_t mtime = vlc_http_msg_get_time(req, "If-Unmodified-Since");
+     str = vlc_http_msg_get_header(req, "If-Match");
+ 
+diff --git a/modules/access/http/resource.c b/modules/access/http/resource.c
+index d76c34e127..9e89858dc7 100644
+--- a/modules/access/http/resource.c
++++ b/modules/access/http/resource.c
+@@ -36,6 +36,60 @@
+ #include "connmgr.h"
+ #include "resource.h"
+ 
++/* Fields that only the HTTP stack sets: they describe the connection or the
++ * message framing */
++static bool vlc_http_is_reserved_field(const char *name)
++{
++    static const char *const reserved[] = {
++        "Connection", "Content-Length", "Host", "Keep-Alive", "TE",
++        "Transfer-Encoding", "Upgrade",
++    };
++
++    for (size_t i = 0; i < ARRAY_SIZE(reserved); i++)
++        if (!vlc_ascii_strcasecmp(name, reserved[i]))
++            return true;
++    return false;
++}
++
++/* Adds the resource's extra header fields that the request doesn't have yet */
++static void vlc_http_res_add_extra_headers(const struct vlc_http_resource *res,
++                                           struct vlc_http_msg *req)
++{
++    if (res->extra_headers == NULL)
++        return;
++
++    char *copy = strdup(res->extra_headers);
++    if (unlikely(copy == NULL))
++        return;
++
++    char *saveptr;
++    for (char *line = strtok_r(copy, "\r\n", &saveptr); line != NULL;
++         line = strtok_r(NULL, "\r\n", &saveptr))
++    {
++        char *colon = strchr(line, ':');
++        if (colon == NULL)
++            continue;
++        *colon = '\0';
++
++        /* Field names are tokens: no surrounding whitespace allowed by HTTP,
++         * but be lenient with what callers put around them */
++        const char *name = line + strspn(line, " \t");
++        size_t len = strlen(name);
++        while (len > 0 && (name[len - 1] == ' ' || name[len - 1] == '\t'))
++            len--;
++        line[(name - line) + len] = '\0';
++
++        if (*name == '\0' || vlc_http_is_reserved_field(name)
++         || vlc_http_msg_get_header(req, name) != NULL)
++            continue;
++
++        /* Invalid names are rejected, and CR/LF in values neutralized, by the
++         * message layer */
++        vlc_http_msg_add_header(req, name, "%s", colon + 1);
++    }
++    free(copy);
++}
++
+ static struct vlc_http_msg *
+ vlc_http_res_req(const struct vlc_http_resource *res, void *opaque)
+ {
+@@ -81,6 +135,9 @@ vlc_http_res_req(const struct vlc_http_resource *res, void *opaque)
+         return NULL;
+     }
+ 
++    /* Last, so the fields above always take precedence */
++    vlc_http_res_add_extra_headers(res, req);
++
+     return req;
+ }
+ 
+@@ -150,6 +207,7 @@ int vlc_http_res_get_status(struct vlc_http_resource *res)
+ 
+ static void vlc_http_res_deinit(struct vlc_http_resource *res)
+ {
++    free(res->extra_headers);
+     free(res->bearer);
+     free(res->referrer);
+     free(res->agent);
+@@ -210,6 +268,7 @@ int vlc_http_res_init(struct vlc_http_resource *restrict res,
+     res->agent = (ua != NULL) ? strdup(ua) : NULL;
+     res->referrer = (ref != NULL) ? strdup(ref) : NULL;
+     res->bearer = NULL;
++    res->extra_headers = NULL;
+ 
+     const char *path = url.psz_path;
+     if (path == NULL)
+@@ -383,6 +442,23 @@ char *vlc_http_res_get_bearer_param(struct vlc_http_resource *res,
+     return vlc_http_msg_get_bearer_param(res->response, index, param);
+ }
+ 
++int vlc_http_res_set_extra_headers(struct vlc_http_resource *res,
++                                   const char *headers)
++{
++    char *copy = NULL;
++
++    if (headers != NULL && *headers != '\0')
++    {
++        copy = strdup(headers);
++        if (unlikely(copy == NULL))
++            return -1;
++    }
++
++    free(res->extra_headers);
++    res->extra_headers = copy;
++    return 0;
++}
++
+ int vlc_http_res_set_bearer(struct vlc_http_resource *res, const char *token)
+ {
+     char *copy = strdup(token);
+diff --git a/modules/access/http/resource.h b/modules/access/http/resource.h
+index 2446582878..d360a35338 100644
+--- a/modules/access/http/resource.h
++++ b/modules/access/http/resource.h
+@@ -57,6 +57,7 @@ struct vlc_http_resource
+     char *agent;
+     char *referrer;
+     char *bearer;
++    char *extra_headers;
+ };
+ 
+ int vlc_http_res_init(struct vlc_http_resource *,
+@@ -107,5 +108,18 @@ char *vlc_http_res_get_bearer_param(struct vlc_http_resource *res,
+ int vlc_http_res_set_bearer(struct vlc_http_resource *res,
+                             const char *token);
+ 
++/**
++ * Sets additional request header fields.
++ *
++ * @param headers "Name: Value" lines separated by line feeds (CR LF also
++ * works), or NULL for none. They are added to every request for the resource,
++ * after its own fields. A field the request already has is not added again,
++ * nor are fields that describe the connection or message framing (Host,
++ * Connection, Content-Length, Keep-Alive, TE, Transfer-Encoding, Upgrade).
++ * @return 0 on success, -1 on memory error
++ */
++int vlc_http_res_set_extra_headers(struct vlc_http_resource *res,
++                                   const char *headers);
++
+ /** @} */
+ #endif
+diff --git a/modules/demux/adaptive/http/HTTPConnection.cpp b/modules/demux/adaptive/http/HTTPConnection.cpp
+index 41b4683695..5e9a6d39c8 100644
+--- a/modules/demux/adaptive/http/HTTPConnection.cpp
++++ b/modules/demux/adaptive/http/HTTPConnection.cpp
+@@ -227,7 +227,8 @@ class adaptive::http::LibVLCHTTPSource : public adaptive::BlockStreamInterface
+         }
+ 
+         int create(const ConnectionParams &params,const std::string &ua,
+-                   const std::string &ref, const BytesRange &range)
++                   const std::string &ref, const std::string &headers,
++                   const BytesRange &range)
+         {
+             auto *tpl = static_cast<struct restuple *>(
+                 std::malloc(sizeof(struct restuple)));
+@@ -245,6 +246,12 @@ class adaptive::http::LibVLCHTTPSource : public adaptive::BlockStreamInterface
+                 std::free(tpl);
+                 return -1;
+             }
++            if (!headers.empty() &&
++                vlc_http_res_set_extra_headers(&tpl->resource, headers.c_str()))
++            {
++                vlc_http_res_destroy(&tpl->resource);
++                return -1;
++            }
+             http_res = &tpl->resource;
+             return 0;
+         }
+@@ -367,6 +374,12 @@ LibVLCHTTPConnection::LibVLCHTTPConnection(vlc_object_t *p_object_, AuthStorage
+         referer = std::string(psz_referer);
+         free(psz_referer);
+     }
++    char *psz_headers = var_InheritString(p_object_, "http-headers");
++    if(psz_headers)
++    {
++        headers = std::string(psz_headers);
++        free(psz_headers);
++    }
+ }
+ 
+ LibVLCHTTPConnection::~LibVLCHTTPConnection()
+@@ -417,7 +430,7 @@ RequestStatus LibVLCHTTPConnection::request(const std::string &path,
+     else
+         msg_Dbg(p_object, "Retrieving %s", params.getUrl().c_str());
+ 
+-    if(source->create(params, useragent,referer, range))
++    if(source->create(params, useragent, referer, headers, range))
+         return RequestStatus::GenericError;
+ 
+     /* Set credentials from URL. Deprecated warning will follow */
+diff --git a/modules/demux/adaptive/http/HTTPConnection.hpp b/modules/demux/adaptive/http/HTTPConnection.hpp
+index 2a4733bb33..50d9a73b3e 100644
+--- a/modules/demux/adaptive/http/HTTPConnection.hpp
++++ b/modules/demux/adaptive/http/HTTPConnection.hpp
+@@ -90,6 +90,7 @@ namespace adaptive
+                void reset();
+                std::string useragent;
+                std::string referer;
++               std::string headers;
+                LibVLCHTTPSource *source;
+                ChunksSourceStream *sourceStream;
+                stream_t *stream;
+-- 
+2.50.1 (Apple Git-155)
+
